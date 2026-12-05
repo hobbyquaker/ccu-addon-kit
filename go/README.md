@@ -49,6 +49,12 @@ from `InterfacesList.xml` over XML-RPC with an `init` callback for the events, t
 from ReGa. `Call(ctx, iface, method, params...)` is the classic side of `litesource.Client.Call`:
 the answer as JSON, a `litesource.Double` at any depth sent as a double, a fault as `*Fault`.
 
+A radio process the list names that does not answer when the source first lists the interfaces
+(rfd busy at boot, lighttpd's port not proxied yet) stays in `Interfaces` as not running: calls to
+it fail at once, and the subscription probes it again every `ProbeEvery` (30 s), registers it once
+it answers and sends an `interface` message (state `up`), so the consumer learns its devices then.
+A well-known process the list does not name is only added when it answers.
+
 What a read costs on air is the caller's concern: HmIP `VALUES` come from hmipserver's cache, a
 BidCos `VALUES` read of a value channel is a radio frame; channel 0 and `MASTER` are free on both.
 

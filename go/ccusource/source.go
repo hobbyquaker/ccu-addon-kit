@@ -41,6 +41,9 @@ type Options struct {
 	SweepEvery time.Duration
 	// ReinitEvery is how often the callback registration is renewed; 10 min by default.
 	ReinitEvery time.Duration
+	// ProbeEvery is how often an interface process the list names but that did not answer is
+	// probed again, and registered once it does; 30 s by default, negative only at ReinitEvery.
+	ProbeEvery time.Duration
 	// NamesEvery is how often the names are read from ReGa to notice a change; 10 min.
 	NamesEvery time.Duration
 	Log        func(string, ...any)
@@ -81,6 +84,9 @@ func New(o Options) *Source {
 	}
 	if o.NamesEvery == 0 {
 		o.NamesEvery = 10 * time.Minute
+	}
+	if o.ProbeEvery == 0 {
+		o.ProbeEvery = 30 * time.Second
 	}
 	if o.Log == nil {
 		o.Log = log.Printf
@@ -152,14 +158,19 @@ func (s *Source) loadInterfaces(ctx context.Context) []iface {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ifaces != nil {
-		return s.ifaces
+		// a copy: register sets Running in s.ifaces under the lock
+		return append([]iface(nil), s.ifaces...)
 	}
 	urls := map[string]string{}
+	// named are the processes the system's list names: one of them that does not answer yet is
+	// kept (not running) and probed again, a well-known one the list does not name is not
+	named := map[string]bool{}
 	if b, err := os.ReadFile(s.o.InterfacesList); err == nil {
 		if m, err := ParseInterfacesList(b); err == nil {
 			for n, u := range m {
 				if h := httpURL(n, u); h != "" {
 					urls[n] = h
+					named[n] = true
 				}
 			}
 		} else {
@@ -196,15 +207,16 @@ func (s *Source) loadInterfaces(ctx context.Context) []iface {
 	wg.Wait()
 	var out []iface
 	for idx, n := range names {
+		if !running[idx] && !named[n] {
+			continue // a well-known radio process the list does not name and that is not there
+		}
 		if !running[idx] {
-			if _, listed := wellKnown[n]; listed {
-				continue // a radio process that is not there: not an interface of this CCU
-			}
+			s.logf("ccusource: %s does not answer yet", n)
 		}
 		out = append(out, iface{Interface: litesource.Interface{Name: n, Protocol: "xmlrpc", URLPath: urls[n], Running: running[idx]}, url: urls[n], client: clients[idx]})
 	}
 	s.ifaces = out
-	return out
+	return append([]iface(nil), out...)
 }
 
 // Interfaces lists the interface processes that answer.
@@ -219,6 +231,12 @@ func (s *Source) Interfaces(ctx context.Context) ([]litesource.Interface, error)
 func (s *Source) iface(ctx context.Context, name string) (*iface, error) {
 	for _, i := range s.loadInterfaces(ctx) {
 		if i.Name == name {
+			if !i.Running && wellKnown[name] != "" {
+				// a radio process the list names that has not answered yet: an error at once,
+				// not a call that may hang on a half-started process; the subscription's probe
+				// marks it running (and announces it) once it answers
+				return nil, fmt.Errorf("ccusource: %s does not answer (yet)", name)
+			}
 			ii := i
 			return &ii, nil
 		}
@@ -418,10 +436,16 @@ func (s *Source) Subscribe(ctx context.Context, f litesource.Filter, since strin
 			cancel()
 			srv.Close()
 		}()
-		s.register(ctx, cbURL)
+		s.register(ctx, cbURL, ch, false)
 		ch <- litesource.Message{Type: "hello"}
 		reinit := time.NewTicker(s.o.ReinitEvery)
 		defer reinit.Stop()
+		var probe <-chan time.Time
+		if s.o.ProbeEvery > 0 {
+			t := time.NewTicker(s.o.ProbeEvery)
+			defer t.Stop()
+			probe = t.C
+		}
 		var sweep <-chan time.Time
 		if s.o.SweepEvery > 0 {
 			t := time.NewTicker(s.o.SweepEvery)
@@ -433,7 +457,9 @@ func (s *Source) Subscribe(ctx context.Context, f litesource.Filter, since strin
 			case <-ctx.Done():
 				return
 			case <-reinit.C:
-				s.register(ctx, cbURL)
+				s.register(ctx, cbURL, ch, false)
+			case <-probe:
+				s.register(ctx, cbURL, ch, true)
 			case <-sweep:
 				s.sweep(ctx, ch, want)
 			}
@@ -445,8 +471,10 @@ func (s *Source) Subscribe(ctx context.Context, f litesource.Filter, since strin
 // register tells every running interface process the callback, all at once - an init takes
 // its time (VirtualDevices answers after about ten seconds, it pushes its devices first) and
 // one must not hold the others up; a process that was down is probed again first (it may have
-// come up since), so a CCU whose radio process starts late still delivers once it is there.
-func (s *Source) register(ctx context.Context, cbURL string) {
+// come up since), so a CCU whose radio process starts late still delivers once it is there; its
+// coming up is an "interface" message (state "up"), so the consumer learns its devices. downOnly
+// registers only the processes that were not running (the frequent probe between re-inits).
+func (s *Source) register(ctx context.Context, cbURL string, ch chan<- litesource.Message, downOnly bool) {
 	ifaces := s.loadInterfaces(ctx)
 	var wg sync.WaitGroup
 	for idx := range ifaces {
@@ -457,6 +485,7 @@ func (s *Source) register(ctx context.Context, cbURL string) {
 			if !s.wanted(i.Name) {
 				return
 			}
+			came := false
 			if !i.Running {
 				cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				_, err := i.client.Call(cctx, "system.listMethods")
@@ -469,6 +498,9 @@ func (s *Source) register(ctx context.Context, cbURL string) {
 					s.ifaces[idx].Running = true
 				}
 				s.mu.Unlock()
+				came = true
+			} else if downOnly {
+				return
 			}
 			cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			start := time.Now()
@@ -478,6 +510,13 @@ func (s *Source) register(ctx context.Context, cbURL string) {
 				s.logf("ccusource: %s: init: %v", i.Name, err)
 			} else {
 				s.logf("ccusource: %s: registered for events (%.1f s)", i.Name, time.Since(start).Seconds())
+			}
+			if came {
+				s.logf("ccusource: %s answers now", i.Name)
+				select {
+				case ch <- litesource.Message{Type: "interface", Interface: &litesource.InterfaceChange{Interface: i.Name, State: "up", TS: time.Now()}}:
+				case <-ctx.Done():
+				}
 			}
 		}(idx)
 	}
@@ -493,7 +532,7 @@ func (s *Source) wanted(name string) bool {
 
 func (s *Source) unregister(ctx context.Context, cbURL string) {
 	s.mu.Lock()
-	ifaces := s.ifaces
+	ifaces := append([]iface(nil), s.ifaces...)
 	s.mu.Unlock()
 	for _, i := range ifaces {
 		if i.Running && s.wanted(i.Name) {

@@ -6,11 +6,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,7 +154,8 @@ func TestSource(t *testing.T) {
 	defer cancel()
 
 	// the interfaces: the one that answers; the binrpc one maps to its well-known port, which
-	// nobody answers here, so it is left out; VirtualDevices is kept but not running
+	// nobody answers here, but the list names it, so it is kept, not running (probed again);
+	// VirtualDevices is kept but not running
 	ifs, err := s.Interfaces(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +164,7 @@ func TestSource(t *testing.T) {
 	for _, i := range ifs {
 		names = append(names, i.Name+":"+map[bool]string{true: "up", false: "down"}[i.Running])
 	}
-	if strings.Join(names, ",") != "HmIP-RF:up,VirtualDevices:down" {
+	if strings.Join(names, ",") != "BidCos-RF:down,HmIP-RF:up,VirtualDevices:down" {
 		t.Fatalf("interfaces: %v", names)
 	}
 	if err := s.Probe(ctx); err != nil {
@@ -354,5 +358,110 @@ func TestSubscribeOnlyTheFilteredInterfaces(t *testing.T) {
 	}
 	if !strings.HasPrefix(iinits, "battery-HmIP-RF") {
 		t.Fatalf("HmIP-RF inits: %s", iinits)
+	}
+}
+
+// A radio process the list names that does not answer at the start (rfd busy at boot, lighttpd's
+// port not proxied yet) is kept, probed again, registered once it answers and announced as an
+// "interface" message, so the consumer learns its devices; a well-known process the list does
+// not name and that does not answer is still left out.
+func TestLateRadioProcess(t *testing.T) {
+	ip := newDaemon(t)
+	bid := newDaemon(t)
+	var ready atomic.Bool
+	target, _ := url.Parse(bid.srv.URL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(front.Close)
+	list := filepath.Join(t.TempDir(), "InterfacesList.xml")
+	os.WriteFile(list, []byte(`<?xml version="1.0" encoding="utf-8" ?><interfaces v="1.0">
+<ipc><name>HmIP-RF</name><url>`+strings.Replace(ip.srv.URL, "http://", "xmlrpc://", 1)+`</url></ipc>
+<ipc><name>BidCos-RF</name><url>`+strings.Replace(front.URL, "http://", "xmlrpc://", 1)+`</url></ipc>
+</interfaces>`), 0o644)
+	port := freePort(t)
+	s := New(Options{ID: "battery", CallbackPort: port, InterfacesList: list, SweepEvery: -1, ReinitEvery: time.Hour, ProbeEvery: 40 * time.Millisecond, NamesEvery: time.Hour, Log: t.Logf})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	ifs, _ := s.Interfaces(ctx)
+	names := []string{}
+	for _, i := range ifs {
+		names = append(names, i.Name+":"+map[bool]string{true: "up", false: "down"}[i.Running])
+	}
+	// BidCos-Wired is well known but neither named nor running: left out
+	if strings.Join(names, ",") != "BidCos-RF:down,HmIP-RF:up" {
+		t.Fatalf("interfaces: %v", names)
+	}
+	if _, err := s.Devices(ctx, "BidCos-RF"); err == nil {
+		t.Fatal("listDevices of a process that does not answer succeeded")
+	}
+
+	ch := s.Subscribe(ctx, litesource.Filter{Interfaces: []string{"HmIP-RF", "BidCos-RF"}}, "")
+	hello := false
+	deadline := time.After(10 * time.Second)
+	for !hello {
+		select {
+		case m := <-ch:
+			if m.Type == "hello" {
+				hello = true
+			}
+			if m.Type == "interface" {
+				t.Fatalf("announced before it answers: %+v", m.Interface)
+			}
+		case <-deadline:
+			t.Fatal("no hello")
+		}
+	}
+	// a few probes go by unanswered
+	time.Sleep(150 * time.Millisecond)
+	bid.mu.Lock()
+	early := len(bid.inits)
+	bid.mu.Unlock()
+	if early != 0 {
+		t.Fatalf("registered before it answered: %d", early)
+	}
+	ready.Store(true)
+	up := false
+	for !up {
+		select {
+		case m := <-ch:
+			if m.Type == "interface" && m.Interface != nil && m.Interface.Interface == "BidCos-RF" && m.Interface.State == "up" {
+				up = true
+			}
+		case <-deadline:
+			t.Fatal("BidCos-RF was not announced")
+		}
+	}
+	bid.mu.Lock()
+	inits := strings.Join(bid.inits, ",")
+	bid.mu.Unlock()
+	if inits != "battery-BidCos-RF" {
+		t.Fatalf("BidCos-RF inits: %q", inits)
+	}
+	ifs, _ = s.Interfaces(ctx)
+	for _, i := range ifs {
+		if i.Name == "BidCos-RF" && !i.Running {
+			t.Fatal("BidCos-RF still not running")
+		}
+	}
+	if devs, err := s.Devices(ctx, "BidCos-RF"); err != nil || len(devs) == 0 {
+		t.Fatalf("devices: %v %v", devs, err)
+	}
+	// the next probe leaves the running ones alone: no second init
+	time.Sleep(150 * time.Millisecond)
+	bid.mu.Lock()
+	n := len(bid.inits)
+	bid.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("inits after more probes: %d", n)
+	}
+	cancel()
+	for range ch {
 	}
 }

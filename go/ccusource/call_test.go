@@ -54,7 +54,11 @@ func TestCall(t *testing.T) {
 	if !errors.As(err, &f) || f.Code != -32601 {
 		t.Fatalf("fault: %v", err)
 	}
-	if _, err := s.Call(ctx, "BidCos-RF", "listDevices"); err == nil || !strings.Contains(err.Error(), "unknown interface") {
+	// a radio process the list names that does not answer: an error at once, no call
+	if _, err := s.Call(ctx, "BidCos-RF", "listDevices"); err == nil || !strings.Contains(err.Error(), "does not answer") {
+		t.Fatalf("not answering: %v", err)
+	}
+	if _, err := s.Call(ctx, "CUxD", "listDevices"); err == nil || !strings.Contains(err.Error(), "unknown interface") {
 		t.Fatalf("unknown interface: %v", err)
 	}
 }
