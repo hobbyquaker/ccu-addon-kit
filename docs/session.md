@@ -90,6 +90,16 @@ cannot set a header (a Grafana datasource's `POST /search`) mounts those routes 
 | `guest` | `1` | `read` |
 | `unknown` | the answer does not parse | a session accepted through the shim |
 
+**Go: the tier.** `Level` merges openccu-lite's `configure` and `operate` into `user`; the Go
+checker keeps them apart in `SessionInfo.Tier` (`administer`, `configure`, `operate`, `read`; `""`
+for an API token, the public viewer, a CCU's session and a system that answers a role only).
+`SessionInfo.Configures()` is true for `configure` and `administer`, and for the `admin` level where
+no tier is known (Full access, a CCU's administrator); an `operate` session, a token of the scope
+`addon:<id>`, the public viewer and `unknown` do not configure. `RequireConfigure(next)` refuses the
+others with `403 forbidden` - for an addon whose `Need` is `user` and whose configuration routes
+(direct links, device settings) an `operate` session may only see. The Tcl check keeps the three
+levels.
+
 Every request belongs to a class: `read` (status, the tabs' GETs), `service` (start/stop/...),
 `log`, `write` (the tabs' POSTs). kit.json's `permissions` says which level each class needs:
 

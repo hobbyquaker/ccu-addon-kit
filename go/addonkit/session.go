@@ -15,7 +15,8 @@ import (
 
 // Level is the kit's user level, the same three the Tcl side maps every platform onto
 // (docs/session.md): openccu-lite's `administer` is admin, `configure` and `operate` are user,
-// `read` is guest; a session whose level is not known is unknown.
+// `read` is guest; a session whose level is not known is unknown. Level merges configure and
+// operate; SessionInfo.Tier keeps them apart (Configures).
 type Level int
 
 const (
@@ -56,6 +57,24 @@ func LevelOf(level, role string) Level {
 	return LevelUnknown
 }
 
+// The tiers of openccu-lite's sessions, as /api/auth/v1/state names them in `level`.
+const (
+	TierAdminister = "administer"
+	TierConfigure  = "configure"
+	TierOperate    = "operate"
+	TierRead       = "read"
+)
+
+// TierOf is openccu-lite's tier of a /state answer's level: one of the four, else "" (an older
+// system that names only a role, or a level this kit does not know).
+func TierOf(level string) string {
+	switch level {
+	case TierAdminister, TierConfigure, TierOperate, TierRead:
+		return level
+	}
+	return ""
+}
+
 // Admits says whether a session of level have may do what needs need: `unknown` is admitted where
 // `user` is needed and refused where `admin` is needed (reading keeps working on a system whose
 // answer does not parse, writing does not open up); `guest` is admitted for guest only.
@@ -76,6 +95,10 @@ type SessionInfo struct {
 	// Scopes are the token's scopes as /state answered them; nil for a session.
 	Scopes []string
 	Level  Level
+	// Tier is openccu-lite's own level of a session - administer, configure, operate or read -
+	// which Level merges (configure and operate are both user). "" where there is none: an API
+	// token, the public viewer, a CCU's session, a system that answered a role only.
+	Tier string
 	// Public marks the public mode's anonymous viewer (openccu-lite's kiosk, X-Occulite-Auth:
 	// public): no ID, no User, LevelGuest, and only on a GET or HEAD the addon marked public.
 	Public bool
@@ -318,7 +341,7 @@ func (c *Checker) confirm(ctx context.Context, id string) (*SessionInfo, error) 
 	if !a.Authenticated || a.SID == "" || (a.SID != id && a.SID != "@"+id+"@") {
 		return nil, ErrRefused
 	}
-	return &SessionInfo{ID: id, User: a.User, Level: LevelOf(a.Level, a.Role)}, nil
+	return &SessionInfo{ID: id, User: a.User, Level: LevelOf(a.Level, a.Role), Tier: TierOf(a.Level)}, nil
 }
 
 func (c *Checker) cached(id string) (SessionInfo, bool) {
@@ -394,6 +417,36 @@ func Require(need Level, next http.Handler) http.Handler {
 		s := FromRequest(r)
 		if s == nil || !Admits(need, s.Level) {
 			WriteError(w, http.StatusForbidden, "forbidden", "the level of this session does not allow it")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Configures says whether the session may change the system's configuration (direct links,
+// device settings): openccu-lite's configure or administer, or the kit's admin level where no
+// tier is known (Full access, a CCU's administrator). An operate session, a token of the addon's
+// own scope (user), the public viewer and an unknown level do not: writing never opens up by doubt.
+func (s *SessionInfo) Configures() bool {
+	if s == nil {
+		return false
+	}
+	switch s.Tier {
+	case TierAdminister, TierConfigure:
+		return true
+	case "":
+		return s.Level == LevelAdmin
+	}
+	return false
+}
+
+// RequireConfigure refuses, with 403 forbidden, a request whose session (attached by Session)
+// does not configure (see Configures): the routes an operate session may not use where the
+// handler's Need is user.
+func RequireConfigure(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !FromRequest(r).Configures() {
+			WriteError(w, http.StatusForbidden, "forbidden", "this needs a session that may configure the system")
 			return
 		}
 		next.ServeHTTP(w, r)

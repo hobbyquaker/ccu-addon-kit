@@ -272,3 +272,78 @@ func TestPrefsAndStatus(t *testing.T) {
 		t.Fatalf("loopback only: %s", l.Addr())
 	}
 }
+
+// configure and operate are both the kit's user level; the tier keeps them apart, and only
+// configure (or administer, or an admin without a tier) configures.
+func TestTiers(t *testing.T) {
+	for in, want := range map[string]string{"administer": TierAdminister, "configure": TierConfigure, "operate": TierOperate, "read": TierRead, "": "", "root": ""} {
+		if got := TierOf(in); got != want {
+			t.Errorf("TierOf(%q) = %q", in, got)
+		}
+	}
+	var none *SessionInfo
+	cases := []struct {
+		s    *SessionInfo
+		want bool
+	}{
+		{none, false},
+		{&SessionInfo{Level: LevelAdmin, Tier: TierAdminister}, true},
+		{&SessionInfo{Level: LevelUser, Tier: TierConfigure}, true},
+		{&SessionInfo{Level: LevelUser, Tier: TierOperate}, false},
+		{&SessionInfo{Level: LevelGuest, Tier: TierRead}, false},
+		{&SessionInfo{Level: LevelAdmin}, true}, // Full access, a CCU's administrator
+		{&SessionInfo{Level: LevelUser}, false}, // a token of addon:<id>, a CCU's user, a role-only answer
+		{&SessionInfo{Level: LevelUnknown}, false},
+		{&SessionInfo{Level: LevelGuest, Public: true}, false},
+	}
+	for i, c := range cases {
+		if got := c.s.Configures(); got != c.want {
+			t.Errorf("case %d: Configures() = %v", i, got)
+		}
+	}
+
+	var calls atomic.Int32
+	const operate, configure = "OPERATEOPERATEOPERATEOPERA", "CONFIGURECONFIGURECONFIGUR"
+	srv := stateServer(t, &calls, func(bearer string) (int, any) {
+		switch bearer {
+		case operate:
+			return 200, map[string]any{"authenticated": true, "sid": bearer, "user": "olga", "level": "operate", "role": "user"}
+		case configure:
+			return 200, map[string]any{"authenticated": true, "sid": bearer, "user": "carl", "level": "configure", "role": "user"}
+		case sid:
+			return 200, map[string]any{"authenticated": true, "sid": bearer, "user": "old", "role": "user"}
+		}
+		return 401, map[string]any{"authenticated": false}
+	})
+	defer srv.Close()
+	seen := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s := FromRequest(r)
+		w.Write([]byte(s.User + ":" + s.Level.String() + ":" + s.Tier))
+	})
+	opts := SessionOptions{Base: srv.URL, Platform: func() Kind { return OpenccuLite }}
+	plain, gated := Session(seen, opts), Session(RequireConfigure(seen), opts)
+	get := func(h http.Handler, id string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/x", nil)
+		r.Header.Set(HeaderSession, id)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	for _, c := range []struct {
+		id, body string
+		gated    int
+	}{{operate, "olga:user:operate", 403}, {configure, "carl:user:configure", 200}, {sid, "old:user:", 403}} {
+		if w := get(plain, c.id); w.Code != 200 || w.Body.String() != c.body {
+			t.Errorf("%s: %d %s", c.id, w.Code, w.Body)
+		}
+		if w := get(gated, c.id); w.Code != c.gated {
+			t.Errorf("RequireConfigure %s: %d", c.id, w.Code)
+		}
+	}
+	// without a session at all (a handler outside Session) nothing configures
+	w := httptest.NewRecorder()
+	RequireConfigure(seen).ServeHTTP(w, httptest.NewRequest("GET", "/x", nil))
+	if w.Code != 403 {
+		t.Errorf("no session: %d", w.Code)
+	}
+}
