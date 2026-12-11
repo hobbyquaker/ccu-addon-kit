@@ -32,6 +32,29 @@ type Client struct {
 	// Silence is how long a stream may say nothing before it is taken as dead; 45 s by default
 	// (occulited pings every 15 s).
 	Silence time.Duration
+	// Timeout caps one request (a call, a read, a write; not the streams): 60 s by default, 0 or
+	// less for none. A long call sets its own with WithCallTimeout.
+	Timeout time.Duration
+}
+
+type callTimeoutKey struct{}
+
+// WithCallTimeout gives the requests made with ctx their own cap instead of the client's
+// Timeout: longer for a call that lasts, such as rfd's updateFirmware, which answers only when the
+// whole transfer is done; 0 or less for none, so that only ctx's own deadline (if any) ends it.
+//
+// openccu-lite bounds a forwarded call on its side as well; a cap here longer than the system's
+// ends with the system's answer, not later.
+func WithCallTimeout(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, callTimeoutKey{}, d)
+}
+
+// timeout is the cap for a request made with ctx.
+func (c *Client) timeout(ctx context.Context) time.Duration {
+	if d, ok := ctx.Value(callTimeoutKey{}).(time.Duration); ok {
+		return d
+	}
+	return c.Timeout
 }
 
 // New makes a client of base (http://127.0.0.1 by default) with the token source; the client
@@ -43,6 +66,7 @@ func New(base string, token addonkit.TokenSource) *Client {
 	c := &Client{base: strings.TrimRight(base, "/"), http: &http.Client{Transport: &addonkit.AuthTransport{Source: token}}}
 	c.Reconnect.Min, c.Reconnect.Max = time.Second, 30*time.Second
 	c.Silence = 45 * time.Second
+	c.Timeout = 60 * time.Second
 	return c
 }
 
@@ -89,8 +113,11 @@ func (c *Client) send(ctx context.Context, method, path string, body any, out an
 		}
 		rd = bytes.NewReader(b)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
+	if d := c.timeout(ctx); d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
 	if err != nil {
 		return nil, err

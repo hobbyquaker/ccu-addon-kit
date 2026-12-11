@@ -22,6 +22,7 @@ var rpcID atomic.Int64
 
 // Call sends one JSON-RPC 2.0 call to an interface process through POST /api/rpc/v1/json/{iface}
 // and answers the result. Every method needs the tier the system's table says (reads rpc:read).
+// A call that lasts longer than the client's Timeout (60 s) carries its own: WithCallTimeout.
 // A FLOAT parameter is sent as Double so the process gets a double whatever it looks like.
 func (c *Client) Call(ctx context.Context, iface, method string, params ...any) (json.RawMessage, error) {
 	if params == nil {
